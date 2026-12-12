@@ -4424,29 +4424,52 @@ edit was attempted and optionally why not."
           [,@(mapcar (lambda (x)
                        (alist-get 'eglot-lsp-diag (flymake-diagnostic-data x)))
                      (eglot--flymake-sniff-diagnostics beg end))]
-          ,@(when only `(:only [,only]))
+          ,@(when only `(:only [,@only]))
           ,@(when triggerKind `(:triggerKind ,triggerKind)))))
 
 (cl-defmethod refactor-backend-name ((_backend (eql eglot)))
   "Eglot")
 
-(defvar eglot--refactor-kinds
-  '((quickfix . "quickfix") (refactor . "refactor")
-    (extract . "refactor.extract") (inline . "refactor.inline")
-    (rewrite . "refactor.rewrite") (move . "refactor.move")
-    (source . "source") (organize-imports . "source.organizeImports")
-    (fix-all . "source.fixAll"))
-  "Alist mapping `refactor' kind symbols to LSP code action kinds.")
+(defvar eglot-code-action-kinds
+  '((quickfix "quickfix") (refactor "refactor")
+    (extract "refactor.extract") (inline "refactor.inline")
+    (rewrite "refactor.rewrite") (move "refactor.move")
+    (source "source") (organize-imports "source.organizeImports")
+    (fix-all "source.fixAll"))
+  "Alist mapping `refactor' kinds to LSP code action kinds.
+Each element looks like (KIND LSP-KIND...).  KIND is a symbol defined
+with `refactor-defkind' and each LSP-KIND is a string, a name by which
+servers may know KIND.  If more than one KIND has the same LSP-KIND, the
+first one wins.
+
+To support a server's non-standard kinds, add elements to the
+buffer-local value of this variable, say in a major mode's hook.")
+
+(cl-defmethod refactor-backend-kinds ((_backend (eql eglot)))
+  (mapcar #'car eglot-code-action-kinds))
 
 (defun eglot--refactor-kind (lsp-kind)
   "Return `refactor' kind for LSP-KIND, a string, or nil.
-Use the longest prefix of LSP-KIND in `eglot--refactor-kinds', so
+Use the longest prefix of LSP-KIND in `eglot-code-action-kinds', so
 that sub-kinds like \"source.fixAll.ruff\" map to `fix-all'."
   (cl-loop for k = lsp-kind
            then (and (string-match "\\.[^.]*\\'" k)
                      (substring k 0 (match-beginning 0)))
            while k
-           thereis (car (rassoc k eglot--refactor-kinds))))
+           thereis (car (cl-find-if (lambda (e) (member k (cdr e)))
+                                    eglot-code-action-kinds))))
+
+(defun eglot--refactor-only (rkind)
+  "LSP code action kinds to transmit in the `:only' selector.
+Consider RKIND, a refactor kind symbol, and its sub-kinds.  Take the
+LSP names from `eglot-code-action-kinds'."
+  (cl-loop with all = (cl-loop for (k . lsp-kinds) in eglot-code-action-kinds
+                               when (refactor-kind-matches-p k rkind)
+                               append lsp-kinds)
+           ;; Skip duplicates and kinds covered by broader ones.
+           for k in (cl-remove-duplicates all :test #'equal)
+           unless (cl-some (lambda (p) (string-prefix-p (concat p ".") k)) all)
+           collect k))
 
 (cl-defmethod refactor-backend-actions
     ((_backend (eql eglot)) beg end &key rkind callback trigger-kind)
@@ -4462,13 +4485,15 @@ that sub-kinds like \"source.fixAll.ruff\" map to `fix-all'."
                             :data a)
                   collect ra)))
     (let* ((server (eglot--current-server-or-lose))
-           (lsp-rkind (and rkind (cdr (assq rkind eglot--refactor-kinds))))
+           (only (and rkind (eglot--refactor-only rkind)))
            (params
-            (eglot--code-action-params :beg beg :end end :only lsp-rkind
+            (eglot--code-action-params :beg beg :end end :only only
                                        :triggerKind trigger-kind)))
       (cond
        ;; Plenty of servers don't do code actions: just offer none.
        ((not (eglot-server-capable :codeActionProvider)) nil)
+       ;; Nor can we offer any of a kind with no LSP counterpart.
+       ((and rkind (not only)) nil)
        (callback
         (eglot--async-request
          server
